@@ -1,13 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import axios from 'axios'
 import {
   AcademicCapIcon,
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
-  CheckCircleIcon,
+  ChevronDownIcon,
   ClipboardDocumentIcon,
   DocumentArrowDownIcon,
-  ExclamationTriangleIcon,
   FolderIcon,
   PlayIcon,
   TrophyIcon,
@@ -86,6 +85,14 @@ type WildcardEntry = {
   name: string
 }
 
+type RosterWarning = {
+  sourceTeam: string
+  rosterTeams: string[]
+  personNumber: string
+  trainerName: string
+  activities: Array<{ eventId: string; date: string; type: string; name: string }>
+}
+
 type GenerateResult = {
   season: string
   team: Team | 'All'
@@ -129,6 +136,7 @@ type GenerateResult = {
       availableTrainers: string[]
     }>
   }
+  rosterWarnings?: RosterWarning[]
   conflicts: Array<{
     sourceTeam: string
     trainer: string
@@ -164,6 +172,7 @@ function App() {
   const [downloads, setDownloads] = useState<DownloadFile[]>([])
   const [teamStatuses, setTeamStatuses] = useState<TeamStatus[]>([])
   const [wildcards, setWildcards] = useState<WildcardEntry[]>([])
+  const [rosterAudit, setRosterAudit] = useState<{ season: string; warnings: RosterWarning[] }>({ season: '', warnings: [] })
   const [season, setSeason] = useState('2026-2')
   const [selectedTarget, setSelectedTarget] = useState('')
   const [rowTargets, setRowTargets] = useState<Record<string, string>>({})
@@ -209,6 +218,15 @@ function App() {
   const selectedGenerateRun = selectedGenerateKey ? generateRuns[selectedGenerateKey] : undefined
   const generateResult = selectedGenerateRun?.result ?? null
   const generateError = selectedGenerateRun?.error ?? ''
+  const sortedMissingEvents = [...(generateResult?.events.missing ?? [])].sort(
+    (left, right) =>
+      left.sourceTeam.localeCompare(right.sourceTeam, undefined, { numeric: true }) ||
+      left.type.localeCompare(right.type) ||
+      eventDateSortKey(left.date).localeCompare(eventDateSortKey(right.date)),
+  )
+  const visibleRosterWarnings = rosterAudit.season === season
+    ? rosterAudit.warnings.filter(warning => selectedAll || warning.sourceTeam === selectedStatus?.team)
+    : []
   const hasMissingEntries = Boolean(
     generateResult &&
       (generateResult.persons.missing.length > 0 ||
@@ -280,15 +298,19 @@ function App() {
     try {
       const configResponse = await api.get<AppConfig>('/config')
       const activeSeason = season || configResponse.data.defaultSeason
-      const [downloadsResponse, teamsResponse] = await Promise.all([
+      const [downloadsResponse, teamsResponse, rosterResponse] = await Promise.all([
         api.get<DownloadFile[]>('/downloads', {
           params: { season: activeSeason },
         }),
         api.get<TeamStatus[]>('/teams', {
           params: { season: activeSeason },
         }),
+        api.get<RosterWarning[]>('/roster-warnings', {
+          params: { season: activeSeason },
+        }),
       ])
 
+      setRosterAudit({ season: activeSeason, warnings: rosterResponse.data })
       setConfig(configResponse.data)
       setSeason(activeSeason)
       setDownloads(downloadsResponse.data)
@@ -583,6 +605,16 @@ function App() {
         ...current,
         [generateKey]: { result: response.data, error: '' },
       }))
+      setRosterAudit(current => ({
+        season,
+        warnings: [
+          ...(runningAll || current.season !== season ? [] : current.warnings.filter(warning => warning.sourceTeam !== target?.team)),
+          ...(response.data.rosterWarnings ?? []),
+        ],
+      }))
+      if (runningAll) {
+        await loadTeamStatuses(season)
+      }
       setStatus(`Generated ${season}/${targetLabel}`)
     } catch (error) {
       const message = axios.isAxiosError(error)
@@ -876,9 +908,29 @@ function App() {
             <div className="border-b border-slate-200 px-4 py-3">
               <h2 className="text-sm font-semibold uppercase text-slate-500">Teams</h2>
             </div>
-            <div className="divide-y divide-slate-200">
+            <div
+              className="divide-y divide-slate-200"
+              onKeyDown={(event) => {
+                if (controlsLocked || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return
+                event.preventDefault()
+                const buttons = Array.from(
+                  event.currentTarget.querySelectorAll<HTMLButtonElement>('button[data-target-id]'),
+                )
+                const currentIndex = buttons.findIndex((button) => button === document.activeElement)
+                const nextIndex = Math.max(
+                  0,
+                  Math.min(buttons.length - 1, currentIndex + (event.key === 'ArrowDown' ? 1 : -1)),
+                )
+                const nextButton = buttons[nextIndex]
+                if (nextButton) {
+                  setSelectedTarget(nextButton.dataset.targetId ?? '')
+                  nextButton.focus()
+                }
+              }}
+            >
               <button
                 type="button"
+                data-target-id={allTargetId}
                 disabled={controlsLocked}
                 onClick={() =>
                   setSelectedTarget((current) => (current === allTargetId ? '' : allTargetId))
@@ -893,6 +945,7 @@ function App() {
                 <button
                   type="button"
                   key={target.id}
+                  data-target-id={target.id}
                   disabled={controlsLocked}
                   onClick={() =>
                     setSelectedTarget((current) => (current === target.id ? '' : target.id))
@@ -951,7 +1004,8 @@ function App() {
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <CollapsiblePanel title="Stats" storageKey="spielerplus2nds.stats.expanded">
+            <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
               {summary.map((item) => (
                 <MetricPanel
                   key={item.label}
@@ -963,13 +1017,13 @@ function App() {
               ))}
             </div>
 
-            <div className="mt-4 rounded border border-slate-300 bg-white p-4">
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="text-lg font-semibold">Wildcards</h2>
-                <span className="text-xs font-medium text-slate-500">
-                  nds+anwesenheiten-always.csv
-                </span>
-              </div>
+            </CollapsiblePanel>
+
+            <CollapsiblePanel
+              title="Wildcards"
+              storageKey="spielerplus2nds.wildcards.expanded"
+              description="nds+anwesenheiten-always.csv"
+            >
               {selectedTarget && !selectedAll ? (
                 wildcards.length > 0 ? (
                   <div className="mt-3 overflow-hidden rounded border border-slate-200">
@@ -1007,21 +1061,38 @@ function App() {
                     : 'Choose a folder to show wildcard attendance rows.'}
                 </p>
               )}
-            </div>
+            </CollapsiblePanel>
 
-            <div className="mt-4 rounded border border-slate-300 bg-white p-4">
-              <h2 className="text-lg font-semibold">Summary</h2>
-              <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
-                <StatusLine
-                  ok={Boolean(selectedStatus?.exists)}
-                  text={selectedStatus?.exists ? 'Team folder exists' : 'Team folder is missing'}
-                />
-                <StatusLine
-                  ok={downloads.length === 0}
-                  text={downloads.length === 0 ? 'No pending downloads' : `${downloads.length} download files waiting`}
-                />
+            {visibleRosterWarnings.length > 0 && (
+              <div className="mt-4 rounded border border-amber-300 bg-amber-50 p-3" role="status">
+                <h3 className="text-sm font-semibold text-amber-950">
+                  Confirmed trainers missing from the team’s NDS roster
+                </h3>
+                <p className="mt-1 text-sm text-amber-900">
+                  These trainers confirmed attendance in statistics but are absent from the team’s NDS roster.
+                  Register them in the correct NDS course, refresh its trainer export, then generate again.
+                  For shared teams, choose the appropriate subteam. Activity matching and conflicts still apply.
+                </p>
+                <div className="mt-3 divide-y divide-amber-200">
+                  {visibleRosterWarnings.map((warning) => (
+                    <details key={`${warning.sourceTeam}-${warning.personNumber}`} className="py-2">
+                      <summary className="cursor-pointer text-sm font-medium text-amber-950">
+                        {warning.sourceTeam} · {warning.trainerName} · {warning.activities.length} confirmed activities
+                        <span className="ml-2 font-normal">NDS course: {warning.rosterTeams.join(' / ')}</span>
+                      </summary>
+                      <p className="mt-2 text-xs text-amber-900">Person number: {warning.personNumber}</p>
+                      <ul className="mt-1 space-y-1 text-sm text-amber-950">
+                        {warning.activities.map((activity) => (
+                          <li key={`${activity.eventId}-${activity.date}-${activity.type}-${activity.name}`}>
+                            {activity.date} · {activity.type} · {activity.name}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
             {generateResult && hasMissingEntries && (
               <div className="mt-4 rounded border border-amber-300 bg-white p-4">
@@ -1104,7 +1175,7 @@ function App() {
                           <span>Activity</span>
                           <span>Date</span>
                         </div>
-                        {generateResult.events.missing.map((event) => (
+                        {sortedMissingEvents.map((event) => (
                           <div
                             key={`${event.sourceTeam}-${event.type}-${event.date}`}
                             className="grid grid-cols-[70px_minmax(120px,1fr)_150px] px-3 py-2"
@@ -1571,17 +1642,62 @@ function MetricPanel({
   )
 }
 
-function StatusLine({ ok, text }: { ok: boolean; text: string }) {
+function CollapsiblePanel({
+  title,
+  storageKey,
+  description,
+  children,
+}: {
+  title: string
+  storageKey: string
+  description?: string
+  children: ReactNode
+}) {
+  const [expanded, setExpanded] = useState(() => {
+    try {
+      return localStorage.getItem(storageKey) === 'true'
+    } catch {
+      return false
+    }
+  })
+
+  function toggle() {
+    const next = !expanded
+    setExpanded(next)
+    try {
+      localStorage.setItem(storageKey, String(next))
+    } catch {
+      // Keep the toggle usable when browser storage is unavailable.
+    }
+  }
+
   return (
-    <div className="flex items-center gap-2 rounded border border-slate-200 bg-white px-3 py-2">
-      {ok ? (
-        <CheckCircleIcon className="h-5 w-5 text-emerald-600" />
-      ) : (
-        <ExclamationTriangleIcon className="h-5 w-5 text-amber-600" />
-      )}
-      <span>{text}</span>
-    </div>
+    <section className="mb-4 rounded border border-slate-300 bg-white p-4">
+      <h2>
+        <button
+          type="button"
+          onClick={toggle}
+          aria-expanded={expanded}
+          aria-controls={storageKey}
+          className="flex w-full items-center justify-between gap-3 text-left"
+        >
+          <span className="text-lg font-semibold">{title}</span>
+          <span className="flex items-center gap-3">
+            {description && <span className="text-xs font-medium text-slate-500">{description}</span>}
+            <ChevronDownIcon className={`h-5 w-5 text-slate-600 ${expanded ? 'rotate-180' : ''}`} />
+          </span>
+        </button>
+      </h2>
+      <div id={storageKey} hidden={!expanded} className="mt-3">
+        {children}
+      </div>
+    </section>
   )
+}
+
+function eventDateSortKey(date: string): string {
+  const match = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(date)
+  return match ? `${match[3]}-${match[2].padStart(2, '0')}-${match[1].padStart(2, '0')}` : date
 }
 
 function ActivityIcons({ activityType }: { activityType: string }) {
